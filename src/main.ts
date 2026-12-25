@@ -5,11 +5,11 @@ import { BasePlugin, getBaseSettings } from '../../scrypted-apocaliss-base/src/b
 import { Syslog } from "./syslog";
 import { getPluginConsole, parseLog, RemoteLogService, RemoteLogServiceEnum } from "./utils";
 import { Deferred } from "../../scrypted/common/src/deferred";
-import { createAsyncQueueFromGenerator } from '../../scrypted/common/src/async-queue';
 
 export default class RemoteBackup extends BasePlugin {
     logService: RemoteLogService;
     stopSignalMap: Record<string, Deferred<void>> = {};
+    closePluginLogMap: Record<string, () => void> = {};
     checkInterval: NodeJS.Timeout;
     pluginLoggerId: Record<string, string> = {};
 
@@ -128,7 +128,6 @@ export default class RemoteBackup extends BasePlugin {
                 const signal = this.stopSignalMap[pluginDeviceId];
                 if (!signal || signal.finished) {
                     logger.log(`Plugin ${pluginDevice.pluginId} was kileld. Try restart`);
-                    this.stopSignalMap[pluginDeviceId] = undefined;
                     this.listenPluginLog(pluginDevice).catch(logger.log);
                 }
             }
@@ -158,7 +157,14 @@ export default class RemoteBackup extends BasePlugin {
     }
 
     async stop() {
-        this.logService?.disconnect();
+        this.stopCheckListener();
+        for (const close of Object.values(this.closePluginLogMap))
+            close();
+        this.closePluginLogMap = {};
+        for (const signal of Object.values(this.stopSignalMap))
+            signal.resolve();
+        this.stopSignalMap = {};
+        await this.logService?.disconnect();
     }
 
     async getSettings() {
@@ -179,32 +185,47 @@ export default class RemoteBackup extends BasePlugin {
     }
 
     async listenPluginLog(plugin: ScryptedDeviceBase) {
-        const { remoteGenerator } = await getPluginConsole({ pluginId: plugin.pluginId, onClosed: () => this.stopSignalMap[plugin.id].resolve() });
         const logger = this.getLogger();
-        const signal = this.stopSignalMap[plugin.id];
+        const signal = new Deferred<void>();
+        this.stopSignalMap[plugin.id] = signal;
 
-        if (signal) {
-            signal.resolve();
-        }
+        let close: (() => void) | undefined;
+        try {
+            const { remoteGenerator, close: closeLog } = await getPluginConsole({ pluginId: plugin.pluginId });
+            close = closeLog;
+            this.closePluginLogMap[plugin.id] = close;
+            logger.log(`Starting logs from ${plugin.pluginId}`);
 
-        this.stopSignalMap[plugin.id] = new Deferred<void>();
-        logger.log(`Starting logs from ${plugin.pluginId}`);
-
-        for await (const data of remoteGenerator) {
-            const signal = this.stopSignalMap[plugin.id];
-            if (!data || signal.finished) {
-                logger.log('Plugin closed connection');
-                break;
+            if (signal.finished) {
+                logger.log(`Stopped logs from ${plugin.pluginId}`);
+                return;
             }
-            const message = String(Buffer.from(data));
-            const { message: parsedMessage, severity } = parseLog(message);
-            this.logService?.push({
-                level: severity,
-                message: parsedMessage,
-                plugin: plugin.name.replaceAll(' ', ''),
-                timestamp: new Date()
-            });
-            logger.debug(JSON.stringify({ message, severity, plugin: plugin.name, parsedMessage }));
+
+            for await (const data of remoteGenerator) {
+                if (!data || signal.finished) {
+                    logger.log('Plugin closed connection');
+                    break;
+                }
+                const message = String(Buffer.from(data));
+                const { message: parsedMessage, severity } = parseLog(message);
+                this.logService?.push({
+                    level: severity,
+                    message: parsedMessage,
+                    plugin: plugin.name.replaceAll(' ', ''),
+                    timestamp: new Date()
+                });
+                logger.debug(JSON.stringify({ message, severity, plugin: plugin.name, parsedMessage }));
+            }
+        }
+        catch (e) {
+            if (!signal.finished)
+                logger.log(`Error listening to ${plugin.pluginId} logs`, e);
+        }
+        finally {
+            close?.();
+            if (this.closePluginLogMap[plugin.id] === close)
+                delete this.closePluginLogMap[plugin.id];
+            signal.resolve();
         }
     }
 
